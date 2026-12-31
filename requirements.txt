@@ -1,4 +1,5 @@
 numpy
 Pillow
 imageio-ffmpeg
-playwright>=1.40
+scipy
+playwright==1.66.1
