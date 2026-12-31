@@ -2,14 +2,17 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# The whole website ships inside TownAI-Deploy.zip (already in the repo).
-# This Dockerfile unpacks it during the build — nothing else to upload.
-COPY TownAI-Deploy.zip /app/TownAI-Deploy.zip
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt \
+ && playwright install --with-deps chromium
 
-RUN python3 -m zipfile -e /app/TownAI-Deploy.zip /app \
- && pip install --no-cache-dir numpy Pillow imageio-ffmpeg "playwright>=1.40" \
- && playwright install --with-deps chromium \
- && mkdir -p /home/user /app/TownAI/jobs \
+COPY TownAI /app/TownAI
+COPY roblox_chess /app/roblox_chess
+COPY Version3_Engine /app/Version3_Engine
+COPY Version1_Engine /app/Version1_Engine
+
+# the engines use /home/user/... paths — link them to the bundled copies
+RUN mkdir -p /home/user /app/TownAI/jobs \
  && ln -sfn /app/roblox_chess /home/user/roblox_chess \
  && ln -sfn /app/Version3_Engine /home/user/Version3_Engine \
  && ln -sfn /app/Version1_Engine /home/user/Version1_Engine

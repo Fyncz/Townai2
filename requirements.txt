@@ -1,0 +1,4 @@
+numpy
+Pillow
+imageio-ffmpeg
+playwright>=1.40
