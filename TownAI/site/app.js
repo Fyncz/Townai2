@@ -202,6 +202,12 @@ function renderSettings() {
       <h2>Access</h2>
       <p class="panel-note">Signed in with a one-time access code (or the owner password). Your permanent access stays on this browser/device.</p>
       <a class="btn btn-ghost" href="/logout">Sign out</a>
+    </div>
+    <div class="panel" id="sysPanel" hidden>
+      <h2>🛠 System check (owner)</h2>
+      <p class="panel-note">Shows whether every video-engine library is installed on the server. If a version fails to render, check here first — anything "MISSING" is the culprit.</p>
+      <button id="sysBtn" class="btn" type="button">Check video engines</button>
+      <pre id="sysOut" class="sys-out"></pre>
     </div>`;
   const showBalance = () => {
     const el = document.getElementById("setBalance");
@@ -209,7 +215,21 @@ function renderSettings() {
     if (el && ME) el.textContent = ME.owner ? "∞ Unlimited (owner)" : (ME.balance + " credits in total");
     if (bd && ME && !ME.owner) bd.innerHTML = "Daily credits left: <b>" + ME.daily_balance + "</b> · Promo credits (never expire): <b>" + ME.promo_balance + "</b>";
   };
-  refreshCredits().then(showBalance);
+  refreshCredits().then(() => {
+    showBalance();
+    if (ME && ME.owner) { const sp = document.getElementById("sysPanel"); if (sp) sp.hidden = false; }
+  });
+  const sysBtn = document.getElementById("sysBtn");
+  if (sysBtn) sysBtn.addEventListener("click", async () => {
+    const out = document.getElementById("sysOut");
+    out.textContent = "Checking…";
+    try {
+      const r = await fetch("/api/health/deps");
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || "check failed");
+      out.textContent = Object.entries(j).map(([k, v]) => k + ": " + v).join("\n");
+    } catch (err) { out.textContent = "⚠ " + err.message; }
+  });
   document.getElementById("promoForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const codeEl = document.getElementById("promoCode");
@@ -269,6 +289,11 @@ function fizzyInit() {
     }
   });
   document.getElementById("fizzyClose").addEventListener("click", () => { panel.hidden = true; });
+  document.querySelectorAll(".fizzy-chips button").forEach(b => b.addEventListener("click", () => {
+    const inp = document.getElementById("fizzyInput");
+    inp.value = b.dataset.msg;
+    document.getElementById("fizzyForm").requestSubmit();
+  }));
   document.getElementById("fizzyForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const inp = document.getElementById("fizzyInput");
@@ -278,10 +303,28 @@ function fizzyInit() {
     inp.value = "";
     const ctx = fizzyLast || {};
     try {
-      const r = await fetch("/api/chat", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({message: text, version: ctx.version || "", prompt: ctx.prompt || ""})});
+      const r = await fetch("/api/chat", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({message: text, version: ctx.version || "", prompt: ctx.revised || ctx.prompt || ""})});
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || "Fizzy couldn't reply");
       fizzyMsg(j.reply);
+      if (j.options && j.options.length) {
+        const box = document.getElementById("fizzyMsgs");
+        const wrap = document.createElement("div");
+        wrap.className = "fizzy-options";
+        j.options.forEach((o, idx) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.textContent = (idx + 1) + ". " + o.label;
+          b.addEventListener("click", () => {
+            const inp = document.getElementById("fizzyInput");
+            inp.value = ["first one", "second one", "third one"][idx] || o.label;
+            document.getElementById("fizzyForm").requestSubmit();
+          });
+          wrap.appendChild(b);
+        });
+        box.appendChild(wrap);
+        box.scrollTop = box.scrollHeight;
+      }
       if (j.revised_prompt && fizzyLast) fizzyLast.revised = j.revised_prompt;
     } catch (err) { fizzyMsg("⚠ " + err.message); }
   });
@@ -294,7 +337,7 @@ function fizzyInit() {
     if (!fizzyLast) { fizzyMsg("Generate a video first, then I can fix it for you."); fixBtn.disabled = false; return; }
     fizzyMsg("🔧 On it — re-rendering your video with that fix…");
     try {
-      const r = await fetch("/api/chat/fix", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({version: fizzyLast.version, prompt: fizzyLast.prompt, message})});
+      const r = await fetch("/api/chat/fix", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({version: fizzyLast.version, prompt: fizzyLast.revised || fizzyLast.prompt, message})});
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || "Could not start the fix");
       fizzyMsg(j.reply || "Re-rendering…");

@@ -131,6 +131,13 @@ textarea#prompt:focus{outline:2px solid var(--acc);outline-offset:1px}
 .fizzy-fixrow .btn{width:100%}
 .fizzy-form{display:flex;gap:8px;padding:10px 12px;background:#f4f7f9}
 .fizzy-form input{flex:1;min-width:0;border:1px solid #ccd6dd;border-radius:12px;padding:11px 12px;font-size:15px}
+.fizzy-chips{display:flex;gap:7px;flex-wrap:wrap;padding:9px 12px 0;background:#f4f7f9}
+.fizzy-chips button{border:1px solid #e3d3f7;background:#ffffff;color:#6d28d9;border-radius:999px;padding:6px 11px;font-size:13px;font-weight:700;cursor:pointer}
+.fizzy-chips button:hover{background:#f3e8ff}
+.fizzy-options{display:flex;flex-direction:column;gap:7px;margin-left:36px}
+.fizzy-options button{text-align:left;border:1px solid #e3d3f7;background:#ffffff;color:#6d28d9;border-radius:12px;padding:9px 12px;font-weight:800;cursor:pointer}
+.fizzy-options button:hover{background:#f3e8ff}
+.sys-out{background:#101826;color:#b6f09c;border-radius:12px;padding:12px 14px;font-size:12.5px;overflow-x:auto;white-space:pre-wrap;word-break:break-word}
 @media (max-width:1000px){
   .grid{grid-template-columns:repeat(2,1fr)}
 }

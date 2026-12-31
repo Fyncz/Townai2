@@ -268,9 +268,28 @@ def _redeem_promo(identity, code):
         return True, amt, e["balance"] + e["promo"], "ok"
 
 
-# ---- Fizzy, the video-fixer chatbot ------------------------------------
-def _revise_prompt(prompt, message):
-    orig = (prompt or "").strip()
+# ---- Fizzy, the video-fixer chatbot (memory + context aware) ----
+FIZZY_STATE = {}
+FIZZY_LOCK = threading.Lock()
+
+def _fizzy_state(key):
+    with FIZZY_LOCK:
+        return FIZZY_STATE.setdefault(key or "anon", {
+            "turns": 0, "history": [], "original": "", "last_revised": "",
+            "pending_options": [], "last_pick": {}})
+
+def _fizzy_pick(state, pool_key, pool):
+    if not pool:
+        return ""
+    start = int(state.get("turns", 0)) % len(pool)
+    idx = start
+    if state.get("last_pick", {}).get(pool_key) == idx and len(pool) > 1:
+        idx = (idx + 1) % len(pool)
+    state.setdefault("last_pick", {})[pool_key] = idx
+    return pool[idx]
+
+def _revise_prompt(prompt, message, base_override=None):
+    orig = str(base_override if base_override is not None else prompt).strip()
     msg = (message or "").lower()
     rev = orig
     intents = []
@@ -278,23 +297,49 @@ def _revise_prompt(prompt, message):
     def has(*words):
         return any(re.search(r"\b" + re.escape(w), msg) for w in words)
 
+    def remove_phrase(phrase):
+        nonlocal rev
+        rev = re.sub(re.escape(phrase), "", rev, flags=re.I).strip()
+
+    def remove_word(w):
+        nonlocal rev
+        rev = re.sub(r"\b" + re.escape(w) + r"\b", "", rev, flags=re.I).strip()
+
+    neg_night = bool(re.search(r"(no|not|don't|dont|never|stop)\b[^.]{0,24}\b(night|dark|midnight)\b", msg))
+    neg_dance = bool(re.search(r"(no|not|don't|dont|never|stop)\b[^.]{0,24}\bdanc", msg))
     m = re.search(r"remove (?:the )?([a-z]+)", msg)
     if m:
         w = m.group(1)
-        rev = re.sub(r"\b" + re.escape(w) + r"\b", "", rev, flags=re.I).strip()
+        remove_word(w)
         intents.append("removed '" + w + "'")
-    if has("night", "dark", "evening", "midnight"):
+    if neg_night:
+        remove_phrase("at night")
+        remove_word("night")
+        remove_word("midnight")
+        intents.append("back to daytime")
+    if neg_dance:
+        remove_phrase("dancing")
+        remove_word("dance")
+        intents.append("no dancing")
+    wants_night = (not neg_night) and has("night", "dark", "evening", "midnight")
+    wants_day = neg_night or has("day", "sunny", "morning", "bright", "daylight")
+    if wants_night:
         if "night" not in rev.lower():
             rev = (rev + " at night").strip()
         intents.append("night-time mood")
-    elif has("day", "sunny", "morning", "bright", "daylight"):
-        rev = re.sub(r"\b(at night|night|midnight)\b", "", rev, flags=re.I).strip()
-        rev = (rev + " in bright daylight").strip()
+    elif wants_day:
+        remove_phrase("at night")
+        remove_word("night")
+        remove_word("midnight")
+        if "daylight" not in rev.lower():
+            rev = (rev + " in bright daylight").strip()
         intents.append("bright daylight")
     for keys, phrase in [(("danc",), "dancing"), (("wav",), "waving hello"),
                          (("point",), "pointing"), (("sleep", "nap"), "falling asleep"),
                          (("run", "chase"), "running"), (("walk",), "walking")]:
         if has(*keys):
+            if neg_dance and phrase == "dancing":
+                continue
             if phrase.split()[0] not in rev.lower():
                 rev = (rev + " " + phrase).strip()
             intents.append(phrase)
@@ -307,53 +352,170 @@ def _revise_prompt(prompt, message):
                 rev = (rev + ", looking " + mood).strip()
             intents.append("a " + mood + " mood")
             break
-    if has("fast", "quicker", "faster"):
+    if has("fast", "quicker", "faster") and "moving quickly" not in rev.lower():
         rev = (rev + " moving quickly").strip()
         intents.append("faster motion")
-    if has("slow", "slower", "gentle"):
+    if has("slow", "slower", "gentle") and "slowly" not in rev.lower():
         rev = (rev + " moving slowly and gently").strip()
         intents.append("slower, gentler motion")
-    if has("closer", "close up", "zoom", "bigger"):
+    if has("closer", "close up", "zoom", "bigger") and "close up" not in rev.lower():
         rev = (rev + " close up").strip()
         intents.append("closer camera")
-    if has("far", "wide", "further"):
+    if has("far", "wide", "further") and "wide shot" not in rev.lower():
         rev = (rev + " wide shot").strip()
         intents.append("wider shot")
     rev = re.sub(r"\s+", " ", rev).strip(" .")
     if rev:
         rev = rev[0].upper() + rev[1:]
-    if not intents:
+    if not intents and orig:
         extra = (message or "").strip()
         if extra and extra.lower() not in orig.lower():
-            rev = ((orig + ". " + extra).strip() if orig else extra)
+            rev = (orig + ". " + extra).strip()
             intents.append("your requested change")
     return rev, intents
 
-def _fizzy_chat_reply(message, version, prompt):
-    msg = (message or "").lower()
-    revised, intents = _revise_prompt(prompt, message) if prompt else ("", [])
-    if any(w in msg for w in ("hi", "hello", "hey")) and len(msg) < 40:
-        return ("Hi! I'm Fizzy! ⚡ Don't love a video? Tell me what to change — "
-                "like 'make it night', 'make them dance', or 'slower and happier'. "
-                "Chatting with me is free; only re-rendering a fix uses credits."), revised, intents
-    if "credit" in msg:
-        return ("You get 100 credits every day — they refill at midnight (Manila time). "
-                "Promo credits you redeem never expire. Check your balance any time in Settings, "
-                "and failed renders are refunded automatically."), revised, intents
-    if "promo" in msg:
-        return ("Open Settings (top of the page) and paste your promo code there — "
-                "the bonus credits are yours forever, they never expire."), revised, intents
-    if "thank" in msg:
-        return "Anytime! 🎬 That's what I'm here for — happy creating!", revised, intents
-    if "bye" in msg:
-        return "Bye for now! Come back whenever you want a video fixed. ⚡", revised, intents
-    if intents and prompt:
-        what = ", ".join(intents)
-        return (f"I can re-render your video with {what}. It would become: \"" + revised +
-                "\" — tap 'Fix my video' below and I'll rebuild it (that part uses credits)."), revised, intents
-    return ("Tell me what you'd like different — for example 'make it night and dancing' "
-            "or 'slower and happier'. I'll preview the new version of your prompt right here, "
-            "and re-render it when you tap Fix my video."), revised, intents
+def _fizzy_revise_for_fix(prompt, message, state_key="anon"):
+    st = _fizzy_state(state_key)
+    msg_l = (message or "").lower().strip()
+    followup = bool(re.match(r"^(also|and|now|then|plus|too)\b", msg_l))
+    if followup and st.get("last_revised"):
+        base = st["last_revised"]
+    else:
+        base = prompt or st.get("last_revised") or ""
+        if prompt:
+            st["original"] = prompt
+    revised, intents = _revise_prompt(base, message, base_override=base)
+    if revised:
+        st["last_revised"] = revised
+    return revised, intents
+
+def _fizzy_chat_reply(message, version, prompt, state_key="anon"):
+    st = _fizzy_state(state_key)
+    st["turns"] = int(st.get("turns", 0)) + 1
+    msg = (message or "").lower().strip()
+    options = []
+    revised = ""
+    intents = []
+    reply = ""
+
+    sel = None
+    sm = re.search(r"\b(first|1st|second|2nd|third|3rd)\b", msg)
+    if st.get("pending_options"):
+        if sm:
+            sel = {"first": 0, "1st": 0, "second": 1, "2nd": 1, "third": 2, "3rd": 2}[sm.group(1)]
+        elif msg in ("a", "b", "c"):
+            sel = {"a": 0, "b": 1, "c": 2}[msg]
+
+    if sel is not None and sel < len(st.get("pending_options") or []):
+        chosen = st["pending_options"][sel]
+        revised = chosen["revised_prompt"]
+        intents = [chosen["label"]]
+        reply = _fizzy_pick(st, "option_chosen", [
+            f"Great pick — {chosen['label']} it is! New version: '{revised}'. Tap Fix my video when you're ready.",
+            f"Love that choice! Going with {chosen['label']}: '{revised}'. Want any tweaks, or shall we render it?",
+        ])
+    elif ("how are you" in msg or "how's it going" in msg or "hows it going" in msg):
+        reply = _fizzy_pick(st, "howru", [
+            "I'm bubbly and fully charged, thank you! ⚡ Ready to fix some videos — what should we change in yours?",
+            "Cloud nine, as usual! ☁️ Tell me what you'd like different in your video and I'll work my magic.",
+        ])
+    elif ("who are you" in msg or "your name" in msg):
+        reply = "I'm Fizzy — your video-fixing cloud! ☁️ I live inside TownAI: chat with me for free, and when you love my idea, tap Fix my video and I'll re-render it for you."
+    elif "joke" in msg:
+        reply = _fizzy_pick(st, "joke", [
+            "Why did the cloud go to the movies? It heard the forecast was amazing! ☁️ ...I'll stick to fixing videos.",
+            "What do clouds wear under their raincoats? Thunder-wear! ⚡ Okay, back to videos — what are we fixing?",
+        ])
+    elif any(w in msg for w in ("hi", "hello", "hey")) and len(msg) < 40:
+        reply = _fizzy_pick(st, "hi", [
+            "Hi! I'm Fizzy ⚡ Didn't like a video? Tell me what to change — 'make it night', 'slower', 'make them dance' — chatting is free, and tap Fix my video when you like my idea.",
+            "Hellohello! ☁️ I'm Fizzy, your video fixer. Describe the change you want (night/day, dancing, slower, happier...) and I'll preview it right here.",
+        ])
+    elif "credit" in msg:
+        reply = _fizzy_pick(st, "credits", [
+            "You get 100 credits every day — they refill at midnight (Manila time), whatever is left is replaced. Promo credits you redeem never expire, and failed renders are refunded. Your balance is in Settings and at the top of the page.",
+            "Credits refill to 100 daily at midnight Manila time. Promo bonus credits are yours forever once redeemed. You can always check your balance in Settings!",
+        ])
+    elif "promo" in msg:
+        reply = _fizzy_pick(st, "promo", [
+            "Open Settings (top of the page), paste your promo code in the Redeem box — the bonus credits never expire. Each code works once per person.",
+            "Head to Settings → Redeem a promo code, pop it in, and the bonus lands in your balance for good. One redemption per code per person!",
+        ])
+    elif "thank" in msg:
+        reply = _fizzy_pick(st, "thanks", [
+            "Anytime! 🎬 That's what I'm here for — happy creating!",
+            "You're welcome! ☁️ Whenever you're ready for the next tweak, I'm here.",
+        ])
+    elif "bye" in msg:
+        reply = "Bye for now! Come back whenever you want a video fixed. ⚡"
+    elif ("what can you do" in msg or "help" in msg or "options" in msg or "what do you do" in msg):
+        reply = ("Lots! ☁️ I can preview changes to your video before you spend anything — "
+                 "time of day ('night', 'sunny'), action ('dancing', 'waving', 'running'), "
+                 "mood ('happier', 'scared'), speed ('slower', 'faster'), camera ('close up', 'wide'), "
+                 "or remove something ('remove the hat'). Just describe it!")
+    else:
+        followup = bool(re.match(r"^(also|and|now|then|plus|too)\b", msg))
+        if prompt and not followup and prompt != st.get("last_revised"):
+            st["original"] = prompt
+            base = prompt
+        elif st.get("last_revised"):
+            base = st["last_revised"]
+        else:
+            base = prompt or st.get("original") or ""
+        if base:
+            revised, intents = _revise_prompt(base, message, base_override=base)
+            vague = any(w in msg for w in ("better", "nicer", "cooler", "more fun", "improve", "different", "awesome", "prettier", "fix it", "fix the video"))
+            concrete = [i for i in intents if i != "your requested change"]
+            if vague and not concrete:
+                b0 = (st.get("original") or base).rstrip(" .")
+                def _add(desc):
+                    return (b0 + " " + desc).strip()
+                options = [
+                    {"label": "Night party", "revised_prompt": _add("at night dancing, looking happy")},
+                    {"label": "Calm daylight", "revised_prompt": _add("in bright daylight, moving slowly and gently, looking happy")},
+                    {"label": "Close-up wave", "revised_prompt": _add("close up, waving hello, looking happy")},
+                ]
+                st["pending_options"] = options
+                revised = ""
+                reply = ("I can take it a few ways — pick your favorite: 1) Night party, 2) Calm daylight, "
+                         "3) Close-up wave. Tap an option below, or just type 'first', 'second' or 'third'!")
+            elif intents:
+                st["pending_options"] = []
+                what = ", ".join(intents)
+                reply = _fizzy_pick(st, "preview", [
+                    f"I can re-render your video with {what}. It would become: '{revised}' — tap 'Fix my video' below and I'll rebuild it (that part uses credits).",
+                    f"Got it! Adding {what} gives us: '{revised}'. Want more tweaks ('also slower')? Or tap Fix my video to render it.",
+                    f"Here's my take: {what}. New version of your prompt: '{revised}'. Say the word — or tap Fix my video!",
+                ])
+            elif any(w in msg for w in ("yes", "do it", "go ahead", "perfect", "sounds good", "sure")) and st.get("last_revised"):
+                revised = st["last_revised"]
+                intents = ["your last requested change"]
+                reply = _fizzy_pick(st, "affirm", [
+                    f"Perfect — '{revised}' is ready to go. Tap Fix my video and I'll render it!",
+                    f"You got it! Tap Fix my video to render: '{revised}'.",
+                ])
+            else:
+                prev = f" Last idea: '{st['last_revised']}'." if st.get("last_revised") else ""
+                reply = _fizzy_pick(st, "default", [
+                    "Tell me what you'd like different — for example 'make it night and dancing' or 'slower and happier'. I'll preview the new prompt right here" + prev,
+                    "Hmm, tell me a bit more — should it be night or day, faster or slower, dancing or waving? I'll turn it into a new prompt for you to approve" + prev,
+                ])
+                revised = st.get("last_revised") or revised
+                if intents == ["your requested change"]:
+                    intents = []
+        else:
+            reply = _fizzy_pick(st, "novideo", [
+                "Generate a video first, then chat with me here and I'll help you fix it — night or day, dancing or waving, slower or faster, you name it!",
+                "I can fix any video you make ☁️ Make one from any version, then tell me what to change and I'll preview the new prompt for free.",
+            ])
+
+    if revised:
+        st["last_revised"] = revised
+    hist = st.setdefault("history", [])
+    hist.append(("user", message))
+    hist.append(("fizzy", reply))
+    del hist[:-20]
+    return reply, revised, intents, options
 
 LOGIN_HTML = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -603,6 +765,25 @@ class Handler(BaseHTTPRequestHandler):
             return self.serve_file(os.path.join(SITE, "index.html"), "text/html")
         if u == "/api/me":
             return self.send_json(self._me_payload())
+        if u == "/api/health/deps":
+            if not self._is_owner():
+                return self.send_json({"error": "owner only"}, 403)
+            report = {}
+            for mod in ("numpy", "PIL", "scipy", "playwright", "imageio_ffmpeg"):
+                try:
+                    _m = __import__(mod)
+                    report[mod] = "OK " + str(getattr(_m, "__version__", getattr(_m, "__file__", "")))
+                except Exception as _e:
+                    report[mod] = f"MISSING ({_e})"
+            try:
+                import imageio_ffmpeg as _iff
+                _ff = _iff.get_ffmpeg_exe()
+                report["ffmpeg"] = "OK" if os.path.exists(_ff) else "MISSING"
+            except Exception as _e:
+                report["ffmpeg"] = f"MISSING ({_e})"
+            report["playwright_browsers"] = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "default")
+            report["python"] = sys.executable
+            return self.send_json(report)
         if u.startswith("/api/jobs/"):
             rest = u[len("/api/jobs/"):]
             if rest.endswith("/video.mp4"):
@@ -640,13 +821,14 @@ class Handler(BaseHTTPRequestHandler):
             if not message:
                 return self.send_json({"error": "Type a message for Fizzy first."}, 400)
             if u == "/api/chat":
-                reply, revised, intents = _fizzy_chat_reply(message, version if version in VERSIONS else "", prompt)
-                return self.send_json({"reply": reply, "revised_prompt": revised, "intents": intents})
+                skey = "owner" if self._is_owner() else self._identity()
+                reply, revised, intents, options = _fizzy_chat_reply(message, version if version in VERSIONS else "", prompt, skey)
+                return self.send_json({"reply": reply, "revised_prompt": revised, "intents": intents, "options": options})
             if version not in VERSIONS:
                 return self.send_json({"error": "Pick a version first, then ask Fizzy to fix its video."}, 400)
             if not prompt:
                 return self.send_json({"error": "Generate a video first, then Fizzy can fix it."}, 400)
-            revised, intents = _revise_prompt(prompt, message)
+            revised, intents = _fizzy_revise_for_fix(prompt, message, "owner" if self._is_owner() else self._identity())
             if not revised:
                 return self.send_json({"error": "Tell Fizzy what to change in the video."}, 400)
             cost = CREDIT_COSTS.get(version, 10)

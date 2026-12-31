@@ -42,7 +42,20 @@ pal = P["palette"]
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ASSETS = os.path.join(HERE, "v5assets")
-CHROMIUM = "/opt/playwright/browsers/chromium-1243/chrome-linux64/chrome"
+def _find_chromium():
+    import glob as _glob
+    cands = ["/opt/playwright/browsers/chromium-1243/chrome-linux64/chrome"]
+    for pat in ("/ms-playwright/chromium-*/chrome-linux64/chrome",
+                "/opt/playwright/browsers/chromium-*/chrome-linux64/chrome",
+                os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome"),
+                "/root/.cache/ms-playwright/chromium-*/chrome-linux64/chrome"):
+        cands += sorted(_glob.glob(pat))
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    return ""
+
+CHROMIUM = _find_chromium()
 
 init_textures()
 SQ = get_set("square")
