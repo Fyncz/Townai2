@@ -37,6 +37,9 @@ PASSWORD_FILE = os.path.join(HERE, ".townai_password")
 
 def _load_password():
     pw = (os.environ.get("TOWNAI_PASSWORD") or "").strip()
+    if pw.lower() == "off":
+        print("[auth] password gate DISABLED (TOWNAI_PASSWORD=off)", flush=True)
+        return None
     if pw:
         return pw
     try:
@@ -199,6 +202,8 @@ class Handler(BaseHTTPRequestHandler):
         return ""
 
     def _authed(self):
+        if PASSWORD is None:
+            return True
         tok = self._session_token()
         if not tok:
             return False
@@ -222,6 +227,8 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def _auth_route(self, u):  # GET /login (page) and GET /logout
+        if PASSWORD is None:
+            return self._redirect("/")
         if u == "/logout":
             with SESSION_LOCK:
                 SESSIONS.discard(self._session_token())
@@ -244,6 +251,8 @@ class Handler(BaseHTTPRequestHandler):
             pw = (form.get("password") or [""])[0]
         except Exception:
             pw = ""
+        if PASSWORD is None:
+            return self._redirect("/")
         if hmac.compare_digest(pw.encode(), PASSWORD.encode()):
             tok = secrets.token_hex(32)
             with SESSION_LOCK:
