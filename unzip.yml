@@ -1,0 +1,24 @@
+name: Unzip TownAI
+on:
+  push:
+    paths:
+      - 'TownAI-Deploy.zip'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip the website files
+        run: |
+          python3 -m zipfile -e TownAI-Deploy.zip .
+          rm TownAI-Deploy.zip
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "TownAI permanent website"
+            git push
+          fi
