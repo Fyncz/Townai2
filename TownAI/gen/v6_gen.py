@@ -18,7 +18,10 @@ import threading
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
-sys.path.insert(0, "/home/user/roblox_chess/engine")
+for _root in ("/home/user", "/app", os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))):
+    _cand = os.path.join(_root, "roblox_chess/engine")
+    if os.path.isdir(_cand) and _cand not in sys.path:
+        sys.path.insert(0, _cand)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import numpy as np
@@ -32,6 +35,11 @@ from art import init_textures
 from engine import render
 
 DUR, FPS, W, H = 6.0, 24, 540, 960
+try:
+    import os as _os_dur
+    DUR = float(_os_dur.environ.get("TOWNAI_DUR", DUR))
+except Exception:
+    pass
 job_dir, prompt = sys.argv[1], sys.argv[2]
 P = parse_prompt(prompt)
 frames_dir = os.path.join(job_dir, "frames")

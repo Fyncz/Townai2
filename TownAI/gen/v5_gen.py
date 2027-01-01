@@ -20,6 +20,11 @@ from common import parse_prompt
 HERE = os.path.dirname(os.path.abspath(__file__))
 ASSETS = os.path.join(HERE, "v5assets")
 DUR, FPS = 6.0, 12
+try:
+    import os as _os_dur
+    DUR = float(_os_dur.environ.get("TOWNAI_DUR", DUR))
+except Exception:
+    pass
 def _find_chromium():
     import glob as _glob
     cands = ["/opt/playwright/browsers/chromium-1243/chrome-linux64/chrome"]
@@ -122,14 +127,14 @@ window.__setTime = (t) => {
   const lerp = (a,b,u) => a+(b-a)*u;
   const angLerp = (a,b,u) => a + Math.atan2(Math.sin(b-a), Math.cos(b-a))*u;
   const dance = CFG.action === 'dance' && t > 3.0;
-  const walkU = sstep(t/2.8);
+  const walkU = sstep(t/((CFG.dur||6)*0.467));
   const ax = lerp(-2.7, -1.3, walkU), az = lerp(1.3, 1.1, walkU);
   // far, gentle arc camera (characters are ~5.4 units tall: keep ~14 units away)
   const ca = -0.55 + t*0.05;
   camera.position.set(Math.sin(ca)*16.4, 4.9 + 0.3*Math.sin(t*0.4), Math.cos(ca)*16.4);
   camera.lookAt(0.2, 2.3, 0.4);
   const faceCamA = Math.atan2(camera.position.x-ax, camera.position.z-az);
-  let yawA = angLerp(1.45, faceCamA, sstep((t-2.3)/1.1));
+  let yawA = angLerp(1.45, faceCamA, sstep((t-(CFG.dur||6)*0.383)/1.1));
   if (dance) yawA = faceCamA + 0.85*Math.sin(t*2.2);
   A.at(ax, az, yawA);
   if (CFG.action === 'sleep') { A.idle(t); A.look(0.38, 0, 0.18); }
@@ -148,7 +153,7 @@ window.__setTime = (t) => {
   }
   const faceCamB = Math.atan2(camera.position.x-2.9, camera.position.z+0.7);
   const yawToA = Math.atan2(ax-2.9, az+0.7);
-  const yawB = angLerp(yawToA, faceCamB, sstep((t-2.6)/1.2));
+  const yawB = angLerp(yawToA, faceCamB, sstep((t-(CFG.dur||6)*0.433)/1.2));
   B.at(2.9, -0.7, yawB);
   B.idle(t+2);
   if (dance) {

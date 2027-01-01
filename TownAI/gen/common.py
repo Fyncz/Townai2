@@ -12,8 +12,15 @@ import subprocess
 from PIL import ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FONT_LUCKIEST = "/home/user/roblox_chess/fonts/LuckiestGuy.ttf"
-FONT_FREDOKA = "/home/user/Version1_Engine/fonts/Fredoka-Bold.ttf"
+def _find_engine_file(rel):
+    for _root in ("/home/user", "/app", os.path.normpath(os.path.join(HERE, "..", ".."))):
+        _p = os.path.join(_root, rel)
+        if os.path.exists(_p):
+            return _p
+    return os.path.join("/home/user", rel)
+
+FONT_LUCKIEST = _find_engine_file("roblox_chess/fonts/LuckiestGuy.ttf")
+FONT_FREDOKA = _find_engine_file("Version1_Engine/fonts/Fredoka-Bold.ttf")
 
 PALETTES = [  # skin, shirt, pants, shoes, hair
     ("#d6a07d", "#e8643c", "#2e3a52", "#f4f4f6", "#3a2418"),

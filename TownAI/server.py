@@ -12,6 +12,7 @@ import hmac
 import json
 import mimetypes
 import os
+import random
 import re
 import secrets
 import string
@@ -23,14 +24,16 @@ import traceback
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SITE = os.path.join(HERE, "site")
 GEN = os.path.join(HERE, "gen")
 JOBS = os.path.join(HERE, "jobs")
 os.makedirs(JOBS, exist_ok=True)
-VERSIONS = {"v1", "v2", "v3", "v4", "v5", "v6"}
+VERSIONS = {"v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"}
+FREE_VERSIONS = {"v1", "v2", "v3"}
+PREMIUM_VERSIONS = {"v4", "v5", "v6", "v7", "v8"}
 LOCK = threading.Lock()
 PORT = int(os.environ.get("PORT", "8791"))
 
@@ -89,6 +92,7 @@ ACCESS_CODE_HASHES = {
     "23ce2094514c66182af8d6f5ec39b5d37656fb5a06bf94acca1fc2114253a4e5",
     "89d8876313cff24ed3398a3c7bd1279129cb2813311711d5f9ad87b2b461ca74",
     "6af97fa7bee4c3738abea4e9071d8a3dc9b472c7207b99656f380e2be6969d23",
+    "1acd4955240a64f7d483a0dcda1bd009dc427fb7600afbd610efc6e02abd4aef",
 }
 for _extra_code in (os.environ.get("TOWNAI_ACCESS_CODES") or "").split(","):
     if _norm_code(_extra_code):
@@ -130,24 +134,265 @@ def _access_secret():
 _ACCESS_SECRET = _access_secret()
 
 def _permanent_token():
+    # unique nonce per issuance: two people redeeming codes in the same
+    # second must still get different accounts/tokens
     exp = int(time.time()) + PERMANENT_MAX_AGE
-    sig = hmac.new(_ACCESS_SECRET, f"townai-permanent:{exp}".encode(), hashlib.sha256).hexdigest()
-    return f"{exp}.{sig}"
+    nonce = secrets.token_hex(8)
+    sig = hmac.new(_ACCESS_SECRET, f"townai-permanent:{exp}:{nonce}".encode(), hashlib.sha256).hexdigest()
+    return f"{exp}.{nonce}.{sig}"
 
 def _valid_permanent(tok):
     try:
-        exp_s, sig = tok.split(".", 1)
+        parts = (tok or "").split(".")
+        if len(parts) == 3:
+            exp_s, nonce, sig = parts
+            expect = hmac.new(_ACCESS_SECRET, f"townai-permanent:{exp_s}:{nonce}".encode(), hashlib.sha256).hexdigest()
+        elif len(parts) == 2:  # legacy tokens issued before nonces existed
+            exp_s, sig = parts
+            expect = hmac.new(_ACCESS_SECRET, f"townai-permanent:{exp_s}".encode(), hashlib.sha256).hexdigest()
+        else:
+            return False
         exp = int(exp_s)
     except Exception:
         return False
     if exp < int(time.time()):
         return False
-    expect = hmac.new(_ACCESS_SECRET, f"townai-permanent:{exp}".encode(), hashlib.sha256).hexdigest()
     return hmac.compare_digest(sig, expect)
+
+
+
+# ---- one account per person/device -------------------------------------
+# A signed "device" cookie is issued at code redemption and stored
+# server-side linked to that one account. Redeeming another code from the
+# same browser/device (even after logout) is refused - code not consumed.
+DEVICES_FILE = os.path.join(HERE, ".townai_devices.json")
+DEVICE_LOCK = threading.Lock()
+
+def _device_token():
+    exp = int(time.time()) + PERMANENT_MAX_AGE
+    nonce = secrets.token_hex(8)
+    sig = hmac.new(_ACCESS_SECRET, f"townai-device:{exp}:{nonce}".encode(), hashlib.sha256).hexdigest()
+    return f"{exp}.{nonce}.{sig}"
+
+def _valid_device(tok):
+    try:
+        parts = (tok or "").split(".")
+        if len(parts) != 3:
+            return False
+        exp_s, nonce, sig = parts
+        if int(exp_s) < int(time.time()):
+            return False
+        expect = hmac.new(_ACCESS_SECRET, f"townai-device:{exp_s}:{nonce}".encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, expect)
+    except Exception:
+        return False
+
+def _device_id(tok):
+    return hashlib.sha256((tok or "").encode()).hexdigest()[:32]
+
+def _load_devices():
+    try:
+        with open(DEVICES_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _save_devices(data):
+    tmp = DEVICES_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, DEVICES_FILE)
+
+def _device_cookie_value(tok):
+    return f"townai_device={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={PERMANENT_MAX_AGE}"
+
+def _link_device(device_tok, identity, username=None, ip_hash="", ua=""):
+    did = _device_id(device_tok)
+    with DEVICE_LOCK:
+        data = _load_devices()
+        e = data.get(did)
+        if isinstance(e, dict) and e.get("identity") and e["identity"] != identity:
+            return False  # this device already belongs to another account
+        if not isinstance(e, dict):
+            e = {}
+        e.update({"identity": identity, "username": username or e.get("username"),
+                  "created": e.get("created", time.time()),
+                  "ip_hash": ip_hash or e.get("ip_hash", ""), "ua": ua or e.get("ua", "")})
+        data[did] = e
+        _save_devices(data)
+        return True
+
+def _device_record(tok):
+    if not tok or not _valid_device(tok):
+        return None
+    e = _load_devices().get(_device_id(tok))
+    return e if isinstance(e, dict) else None
+
+def _unlink_device_for_identity(identity):
+    with DEVICE_LOCK:
+        data = _load_devices()
+        hits = [k for k, v in data.items() if isinstance(v, dict) and v.get("identity") == identity]
+        for k in hits:
+            del data[k]
+        if hits:
+            _save_devices(data)
+        return len(hits)
+
+def _request_fingerprint(handler):
+    xff = (handler.headers.get("X-Forwarded-For", "") or "").split(",")[0].strip()
+    ip = xff or (handler.client_address[0] if getattr(handler, "client_address", None) else "")
+    ua = (handler.headers.get("User-Agent", "") or "")[:120]
+    return hashlib.sha256(ip.encode()).hexdigest()[:8], ua
+
+# ---- usernames + bans (asked for when a one-time code is redeemed) ----
+USERS_FILE = os.path.join(HERE, ".townai_users.json")
+USERS_LOCK = threading.Lock()
+_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{2,19}$")
+_LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b", "$": "s", "@": "a"})
+_RESERVED_EXACT = {"admin", "administrator", "owner", "staff", "support", "official", "townai", "fizzy",
+                   "moderator", "mod", "root", "system", "bot", "null", "undefined", "anonymous", "test", "helpdesk"}
+_RESERVED_SUB = ("townai", "fizzy", "official", "moderator", "administrator", "supportteam")
+_BAD_SUBSTR = ("fuck", "motherfucker", "bullshit", "shit", "bitch", "bastard", "asshole", "whore", "slut",
+               "nigger", "nigga", "faggot", "retard", "cunt", "dick", "cock", "pussy", "porn", "porno",
+               "puta", "tangina", "gago", "bobo", "tanga", "ulol", "kantot", "bayot", "iyot")
+_BAD_EXACT = {"ass", "sex", "sexy", "cum", "tit", "tits", "boob", "boobs", "xxx", "fag"}
+
+def _load_users():
+    try:
+        with open(USERS_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _save_users(data):
+    tmp = USERS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, USERS_FILE)
+
+def _username_of(identity):
+    if not identity:
+        return None
+    e = _load_users().get(identity)
+    return e.get("username") if isinstance(e, dict) else None
+
+def _is_banned(identity):
+    if not identity:
+        return False
+    e = _load_users().get(identity)
+    return bool(e.get("banned")) if isinstance(e, dict) else False
+
+def _name_key(name):
+    s = (name or "").lower().translate(_LEET)
+    s = re.sub(r"[^a-z0-9]", "", s)
+    collapsed = re.sub(r"(.)\1+", r"\1", s)
+    return s, collapsed
+
+def _bad_username(name):
+    raw = (name or "").lower().translate(_LEET)
+    tokens = [t for t in re.split(r"[^a-z0-9]+", raw) if t]
+    key, collapsed = _name_key(name)
+    if key in _RESERVED_EXACT or collapsed in _RESERVED_EXACT:
+        return True
+    if any(t in _RESERVED_EXACT or t in _BAD_EXACT for t in tokens):
+        return True
+    if any(w in key or w in collapsed for w in _RESERVED_SUB):
+        return True
+    if any(w in key or w in collapsed for w in _BAD_SUBSTR):
+        return True
+    return False
+
+def _validate_username(name, identity=None):
+    name = (name or "").strip()
+    if not name:
+        return "missing"
+    if not _USERNAME_RE.match(name):
+        return "bad"
+    if _bad_username(name):
+        return "bad"
+    norm = name.lower()
+    with USERS_LOCK:
+        for ident, e in _load_users().items():
+            if ident == identity or not isinstance(e, dict):
+                continue
+            if str(e.get("norm") or (e.get("username") or "").lower()) == norm:
+                return "banned" if e.get("banned") else "taken"
+    return None
+
+def _register_username(identity, username):
+    username = (username or "").strip()
+    norm = username.lower()
+    with USERS_LOCK:
+        users = _load_users()
+        e = users.get(identity)
+        if isinstance(e, dict) and e.get("username"):
+            return False
+        for ident, other in users.items():
+            if ident != identity and isinstance(other, dict) and \
+                    str(other.get("norm") or (other.get("username") or "").lower()) == norm:
+                return False
+        if not isinstance(e, dict):
+            e = {}
+        e.update({"username": username, "norm": norm, "created": time.time(), "banned": False})
+        users[identity] = e
+        _save_users(users)
+        return True
+
+def _set_banned(identity, banned):
+    with USERS_LOCK:
+        users = _load_users()
+        e = users.get(identity)
+        if not isinstance(e, dict):
+            e = {"username": None, "norm": None, "created": time.time()}
+        e["banned"] = bool(banned)
+        users[identity] = e
+        _save_users(users)
+        return e
+
+def _all_users_for_admin():
+    users = _load_users()
+    credits = _load_credits()
+    dev_by_ident = {}
+    for _d in _load_devices().values():
+        if isinstance(_d, dict) and _d.get("identity"):
+            dev_by_ident[_d["identity"]] = _d
+    out = []
+    for ident in set(users) | set(credits):
+        ue = users.get(ident) if isinstance(users.get(ident), dict) else {}
+        ce = credits.get(ident) if isinstance(credits.get(ident), dict) else {}
+        try:
+            daily = int(ce.get("balance", _daily_for(ce)) or 0) if ce.get("date") == _today_str() else _daily_for(ce)
+        except Exception:
+            daily = DAILY_CREDITS
+        try:
+            promo = int(ce.get("promo", 0) or 0)
+        except Exception:
+            promo = 0
+        _dev = dev_by_ident.get(ident) or {}
+        out.append({"identity": ident, "username": ue.get("username"), "created": ue.get("created"),
+                    "banned": bool(ue.get("banned", False)), "premium": bool(ce.get("premium", False)) or float(ce.get("premium_until", 0) or 0) > time.time(),
+                    "balance": daily + promo, "device_linked": bool(_dev),
+                    "ip_hash": _dev.get("ip_hash", ""), "same_network_as": None})
+    out.sort(key=lambda r: (r["banned"], -(r["created"] or 0), (r["username"] or "~").lower()))
+    _by_ip = {}
+    for r in sorted(out, key=lambda r: (0 if r.get("username") else 1, r["created"] or 0)):
+        _ip = r.get("ip_hash")
+        if _ip:
+            if _ip in _by_ip and _by_ip[_ip]["identity"] != r["identity"]:
+                r["same_network_as"] = _by_ip[_ip].get("username") or _by_ip[_ip]["identity"][:8]
+            else:
+                _by_ip.setdefault(_ip, r)
+    return out
 
 # ---- daily credits + promo codes --------------------------------------
 DAILY_CREDITS = 100
-CREDIT_COSTS = {"v1": 10, "v2": 10, "v3": 5, "v4": 12, "v5": 20, "v6": 15}
+PLAN_DAILY_CREDITS = {"silver": 200, "gold": 400, "diamond": 600}
+BRONZE_DAILY_CREDITS = 150
+BRONZE_COST = 200
+BRONZE_DAYS = 30
+CREDIT_COSTS = {"v1": 10, "v2": 10, "v3": 5, "v4": 12, "v5": 20, "v6": 15, "v7": 15, "v8": 20}
 CREDITS_FILE = os.path.join(HERE, ".townai_credits.json")
 CREDIT_LOCK = threading.Lock()
 OWNER_TOKENS = set()
@@ -167,6 +412,11 @@ PROMO_CODE_AMOUNTS = {
     "b805ea7ca9c75e0726fc8f0af9e0f99c27eb04c78dc3676a20e8895c22185bff": 100,
     "66489877e1c22dce2bf2795c8f17efdbd9774396fb25abb195575f364bee33df": 200,
     "2c485e093bb91c748f3ce2ab1e990c7d3c94e73bff77f1758d82e0d76b95bb2a": 100,
+    "c53eb2f602f1bfe42118df6e78a01745d1724d80ce1b52c2935dab49c477d202": 500,
+    "2cdad3db036e2a2d691b51564f85fc0469433fd1b034f8776e665db06b3cd826": 500,
+    "2f2d87e9e58a6048c8a73324194618e838188abc756a6cacd02fd27797c036ab": 500,
+    "f4386be202271ec413a76e2997a23e2854e03d2e4a5cdb5c468d0df1e1f396fa": 2000,
+    "72d58fb4ca3923725cba9424822e225d7fa3b9bb1a9482d8167cb50b62a63a6f": 2000,
 }
 for _pair in (os.environ.get("TOWNAI_PROMO_CODES") or "").split(","):
     _pair = _pair.strip()
@@ -174,6 +424,87 @@ for _pair in (os.environ.get("TOWNAI_PROMO_CODES") or "").split(","):
         _code, _amt = _pair.split(":", 1)
         try:
             PROMO_CODE_AMOUNTS[_promo_hash(_code)] = int(_amt)
+        except Exception:
+            pass
+
+
+# ---- premium codes: redeem -> permanent Premium (videos up to 2.5 min) ----
+PREMIUM_CODE_AMOUNTS = {
+    "204ce5fe1ffd0785db37006f36316b8ccd29d3688b5c2012c5841e4cb287688e": 250,
+    "23f95ee70f4b51f6136a320bed5b601f689870e42293b4d316bf427ed4727501": 250,
+    "56044c59bd5a4909337aab4ca332eb12a29c42ee260f8383c782e0dd24aa2ad0": 250,
+    "4b670c04a3bf21b5025ce3ba6863eef0c1672345f173588ea2d559135b09d9c2": 250,
+    "69ef34625da7a4af706be66d5dddaaf1afccfc7c1b14f6dbe15030c4a0f37eeb": 250,
+    "0581de533fb4573b9afaee9c49773b9bb08dd36ed508a818b69707913f714497": 250,
+}
+for _pair in (os.environ.get("TOWNAI_PREMIUM_CODES") or "").split(","):
+    _pair = _pair.strip()
+    if ":" in _pair:
+        _code, _amt = _pair.rsplit(":", 1)
+        try:
+            PREMIUM_CODE_AMOUNTS[_promo_hash(_code)] = int(_amt)
+        except Exception:
+            pass
+
+
+# ---- shop passes: day/week premium passes (+credits); owner hands out codes ----
+PASS_CODE_AMOUNTS = {
+    "b073a3781f1c9453d2aa9969cf3ed1b4c4a521441d7780f7b31b63f7e7c8c42d": (500, 1),
+    "27e98453053eb6f58172e87ab335f8b9f6f9b57622ef39d59cf2fb48905eb145": (500, 1),
+    "f39f8bd9149f55020e72b0478c2ed4cb87eb4e0585160345f483bce63512c314": (500, 1),
+    "f23919d6939fded1d0e7c9e1ad50205173f3bb1e0b44404a1ebf5d4b39c0d33e": (500, 1),
+    "9691496bda84e203d44950d914a329f066df3809ca2d06f110904e07f3bdd585": (1000, 7),
+    "68a456c67dcbb10894b8102453cc66de2fec61e2834b0765aacb7fd6ef3b0d04": (1000, 7),
+    "a57cb2a744bb2687e5124aac101db7b904bc4fc4dc29e1a1943a5b3c9085630b": (1000, 7),
+}
+for _pair in (os.environ.get("TOWNAI_PASS_CODES") or "").split(","):
+    _pair = _pair.strip()
+    _pp = _pair.rsplit(":", 2)
+    if len(_pp) == 3:
+        try:
+            PASS_CODE_AMOUNTS[_promo_hash(_pp[0])] = (int(_pp[1]), int(_pp[2]))
+        except Exception:
+            pass
+
+
+# ---- feature pass: pick ONE feature, free forever (no Premium needed for it) ----
+FEATURE_OPTIONS = [("v4", "Version 4"), ("v5", "Version 5"), ("v6", "Version 6"), ("v7", "Version 7"), ("v8", "Version 8"), ("long", "Long videos (up to 2.5 min)")]
+FEATURE_LABELS = dict(FEATURE_OPTIONS)
+FEATURE_PASS_CODE_AMOUNTS = {
+    "aded5fca8949e09a13ce9d1ad2809bd08cb88081046db1a59e689ae07bfcea66": 100,
+    "b584c086c8c4c17086e763d037730a9c64f656f372ca734c393cf04c1c79022c": 100,
+    "3ad0dbcf0d144a9753171eafa11630e52eba8450985acd0cbe246a9579468fd3": 100,
+    "b87b43422ac933c7645de4a914cc4c127dbbfebf227c441902719bbeef64f867": 100,
+}
+for _pair in (os.environ.get("TOWNAI_FEATURE_CODES") or "").split(","):
+    _pair = _pair.strip()
+    if ":" in _pair:
+        _code, _amt = _pair.rsplit(":", 1)
+        try:
+            FEATURE_PASS_CODE_AMOUNTS[_promo_hash(_code)] = int(_amt)
+        except Exception:
+            pass
+
+
+# ---- monthly plans: silver / gold / diamond (30 days premium + credits + feature picks) ----
+# hash -> (credits, days, feature_slots, plan_name)
+PLAN_CODE_AMOUNTS = {
+    "6c211e1b40856630c26989448cd5fa3b25686f1b6d67e6b62b950a5347d85008": (500, 30, 0, "silver"),
+    "0a41ddd4febe4d84b44092af24b625815c5cdcb1e82316e5fa745596503298aa": (500, 30, 0, "silver"),
+    "8b937b887addb3632c2b8a914773f801b7a86852640898d25a793e62e2b18435": (500, 30, 0, "silver"),
+    "8538b8f922d7726f50759b975628b18ee43056a7e43b393cfe9e421c2650c59d": (1000, 30, 1, "gold"),
+    "56586b1de2909d8b6db73243f60c125960ac63b2ce693f5cb52ee7ee190aab14": (1000, 30, 1, "gold"),
+    "5990669dc2e5d17c8acbac9c88eedae6760c1d1a24a3c4d1730013b226a337eb": (1000, 30, 1, "gold"),
+    "afa48979bff7869b3d616f392747d9bdafab1693c018145becca72611095e106": (2000, 30, 2, "diamond"),
+    "3cca54354f27c8d1f9e89acf4d5ad43f7ccfc7d858ef3caa78aeae75a27f3c40": (2000, 30, 2, "diamond"),
+    "04e63c32c9e7135b893219f6a4d2d10201ef1de19ec47c3d101d48e4a3d3fbf6": (2000, 30, 2, "diamond"),
+}
+for _pair in (os.environ.get("TOWNAI_PLAN_CODES") or "").split(","):
+    _pair = _pair.strip()
+    _pp = _pair.split(":")
+    if len(_pp) == 5:
+        try:
+            PLAN_CODE_AMOUNTS[_promo_hash(_pp[0])] = (int(_pp[1]), int(_pp[2]), int(_pp[3]), _pp[4])
         except Exception:
             pass
 
@@ -194,16 +525,63 @@ def _save_credits(data):
 def _identity_for_token(tok):
     return hashlib.sha256((tok or "anonymous").encode()).hexdigest()[:32]
 
+def _daily_for(e):
+    try:
+        if float((e or {}).get("plan_until", 0) or 0) > time.time() and (e or {}).get("plan") in PLAN_DAILY_CREDITS:
+            return PLAN_DAILY_CREDITS[e["plan"]]
+    except Exception:
+        pass
+    if (e or {}).get("premium"):
+        return PLAN_DAILY_CREDITS["diamond"]
+    if (e or {}).get("bronze"):
+        _bu = (e or {}).get("bronze_until", 0) or 0
+        try:
+            if not _bu or float(_bu) > time.time():
+                return BRONZE_DAILY_CREDITS
+        except Exception:
+            return BRONZE_DAILY_CREDITS
+    return DAILY_CREDITS
+
+
+# ---- Fizzy's Shop: 5 daily quests -> Fizzy Points -> FUN cosmetics + Bronze plan (never credits/premium) ----
+FIZZY_QUEST_POOL = [
+    ("create_video", "🎬 Create a video in any version", 1, 10),
+    ("marathon", "🏃 Create 2 videos today", 2, 20),
+    ("long_video", "🎞️ Create a video of 20 seconds or longer", 1, 15),
+    ("big_prompt", "✍️ Create a video with a long prompt (80+ characters)", 1, 15),
+    ("version_tour", "🌍 Try a different video version than your last one", 1, 15),
+    ("chat_fizzy", "💬 Chat with Fizzy 3 times", 3, 10),
+    ("wordy_friend", "🦜 Send Fizzy a message of 10+ words", 1, 10),
+    ("fix_video", "🛠️ Ask Fizzy to fix a video once", 1, 15),
+    ("spender", "💸 Spend Fizzy Points on something fun in Fizzy's Shop", 1, 10),
+    ("visit_shop", "🛍️ Open Fizzy's Shop", 1, 5),
+    ("visit_settings", "⚙️ Open Settings", 1, 5),
+    ("visit_home", "🏠 Visit the home page", 1, 5),
+]
+FIZZY_ITEMS = {
+    "champion": {"name": "Quest Champion Title", "cost": 40, "icon": "🏆", "slot": "title", "desc": "Show off a 🏆 Quest Champion flair next to your username in Settings."},
+    "sparkle": {"name": "Sparkle Fizzy", "cost": 60, "icon": "✨", "slot": "sparkle", "desc": "The Fizzy button twinkles with sparkles. Pure fizz, zero power."},
+    "rainbow": {"name": "Rainbow Fizzy", "cost": 80, "icon": "🌈", "slot": "theme", "desc": "Fizzy's chat bubbles turn rainbow. Taste the rain(bow)."},
+    "crown": {"name": "Fizzy Crown", "cost": 120, "icon": "👑", "slot": "hat", "desc": "A golden 👑 crown on the Fizzy button, plus a crown by your name in Settings."},
+    "party": {"name": "Party Fizzy", "cost": 150, "icon": "🎈", "slot": "theme", "desc": "Party-pink Fizzy bubbles + confetti when you open Fizzy's Shop."},
+}
+
+def _today_quests():
+    _seed = int(hashlib.md5(_today_str().encode()).hexdigest()[:8], 16)
+    _pool = list(FIZZY_QUEST_POOL)
+    random.Random(_seed).shuffle(_pool)
+    return _pool[:5]
+
 def _credit_state(identity):
     data = _load_credits()
     today = _today_str()
     e = data.get(identity)
     if not isinstance(e, dict):
-        e = {"date": today, "balance": DAILY_CREDITS, "promo": 0, "promos_used": []}
+        e = {"date": today, "balance": DAILY_CREDITS, "promo": 0, "promos_used": [], "premium": False}
         data[identity] = e
     if e.get("date") != today:
         e["date"] = today
-        e["balance"] = DAILY_CREDITS
+        e["balance"] = _daily_for(e)
     if not isinstance(e.get("promos_used"), list):
         e["promos_used"] = []
     try:
@@ -214,6 +592,57 @@ def _credit_state(identity):
         e["promo"] = int(e.get("promo", 0))
     except Exception:
         e["promo"] = 0
+    e["premium"] = bool(e.get("premium", False))
+    _raw_feats = e.get("features")
+    e["features"] = []
+    if isinstance(_raw_feats, list):
+        for _f in _raw_feats:
+            if isinstance(_f, str) and _f in FEATURE_LABELS and _f not in e["features"]:
+                e["features"].append(_f)
+    try:
+        e["feature_slots"] = max(0, int(e.get("feature_slots", 0) or 0))
+    except Exception:
+        e["feature_slots"] = 0
+    try:
+        e["fizzy_points"] = max(0, int(e.get("fizzy_points", 0) or 0))
+    except Exception:
+        e["fizzy_points"] = 0
+    e["bronze"] = bool(e.get("bronze", False))
+    try:
+        e["bronze_until"] = float(e.get("bronze_until", 0) or 0)
+    except Exception:
+        e["bronze_until"] = 0
+    if e["bronze"] and not e["bronze_until"]:
+        e["bronze_until"] = time.time() + BRONZE_DAYS * 86400
+    _raw_owned = e.get("fizzy_owned")
+    e["fizzy_owned"] = []
+    if isinstance(_raw_owned, list):
+        for _oi in _raw_owned:
+            if isinstance(_oi, str) and _oi in FIZZY_ITEMS and _oi not in e["fizzy_owned"]:
+                e["fizzy_owned"].append(_oi)
+    _cos_raw = e.get("fizzy_cosmetics") if isinstance(e.get("fizzy_cosmetics"), dict) else {}
+    e["fizzy_cosmetics"] = {
+        "theme": _cos_raw.get("theme") if _cos_raw.get("theme") in ("rainbow", "party") else None,
+        "hat": _cos_raw.get("hat") if _cos_raw.get("hat") == "crown" else None,
+        "title": _cos_raw.get("title") if _cos_raw.get("title") == "champion" else None,
+        "sparkle": bool(_cos_raw.get("sparkle")),
+    }
+    if not isinstance(e.get("quest_progress"), dict):
+        e["quest_progress"] = {}
+    if not isinstance(e.get("quest_claimed"), list):
+        e["quest_claimed"] = []
+    if not isinstance(e.get("quests_date"), str):
+        e["quests_date"] = ""
+    _plan = e.get("plan")
+    e["plan"] = _plan if _plan in ("silver", "gold", "diamond") else ""
+    try:
+        e["plan_until"] = float(e.get("plan_until", 0) or 0)
+    except Exception:
+        e["plan_until"] = 0
+    try:
+        e["premium_until"] = float(e.get("premium_until", 0) or 0)
+    except Exception:
+        e["premium_until"] = 0
     return data, e
 
 def _get_balance(identity):
@@ -227,6 +656,162 @@ def _balance_parts(identity):
         data, e = _credit_state(identity)
         _save_credits(data)
         return e["balance"] + e.get("promo", 0), e["balance"], e.get("promo", 0)
+
+def _premium_info(identity):
+    if not identity:
+        return False, False, 0.0
+    with CREDIT_LOCK:
+        _data, e = _credit_state(identity)
+        perm = bool(e.get("premium", False))
+        try:
+            until = float(e.get("premium_until", 0) or 0)
+        except Exception:
+            until = 0.0
+        return (perm or until > time.time()), perm, until
+
+def _is_premium(identity):
+    return _premium_info(identity)[0]
+
+def _quest_rollover(e):
+    _today = _today_str()
+    if e.get("quests_date") != _today:
+        e["quests_date"] = _today
+        e["quest_progress"] = {}
+        e["quest_claimed"] = []
+
+def _quest_progress(identity, qid, n=1):
+    if not identity:
+        return
+    with CREDIT_LOCK:
+        data, e = _credit_state(identity)
+        _quest_rollover(e)
+        for (_qid, _title, _target, _reward) in _today_quests():
+            if _qid == qid and qid not in e["quest_claimed"]:
+                try:
+                    _cur = int(e["quest_progress"].get(qid, 0) or 0)
+                except Exception:
+                    _cur = 0
+                _cur = min(_target, _cur + int(n or 0))
+                e["quest_progress"][qid] = _cur
+                if _cur >= _target:
+                    e["quest_claimed"].append(qid)
+                    e["fizzy_points"] = int(e.get("fizzy_points", 0) or 0) + _reward
+        _save_credits(data)
+
+def _quest_version_tour(identity, version):
+    if not identity:
+        return
+    with CREDIT_LOCK:
+        data, e = _credit_state(identity)
+        _quest_rollover(e)
+        _prev = e.get("last_gen_version")
+        e["last_gen_version"] = version
+        if _prev and _prev != version and "version_tour" not in e["quest_claimed"]:
+            for (_qid, _title, _target, _reward) in _today_quests():
+                if _qid == "version_tour":
+                    e["quest_progress"]["version_tour"] = _target
+                    e["quest_claimed"].append("version_tour")
+                    e["fizzy_points"] = int(e.get("fizzy_points", 0) or 0) + _reward
+        _save_credits(data)
+
+def _fizzy_payload(identity):
+    with CREDIT_LOCK:
+        data, e = _credit_state(identity)
+        _quest_rollover(e)
+        _save_credits(data)
+        _quests = []
+        for (_qid, _title, _target, _reward) in _today_quests():
+            try:
+                _prog = int(e["quest_progress"].get(_qid, 0) or 0)
+            except Exception:
+                _prog = 0
+            _quests.append({"id": _qid, "title": _title, "target": _target, "reward": _reward,
+                            "progress": _prog, "claimed": _qid in e["quest_claimed"]})
+        _items = []
+        for _iid, _it in FIZZY_ITEMS.items():
+            _items.append({"id": _iid, "name": _it["name"], "cost": _it["cost"], "icon": _it["icon"],
+                           "desc": _it["desc"], "owned": _iid in e["fizzy_owned"]})
+        return {"points": int(e["fizzy_points"]), "quests": _quests, "items": _items,
+                "owned": list(e["fizzy_owned"]), "cosmetics": dict(e["fizzy_cosmetics"]),
+                "bronze": bool(e.get("bronze", False)) and float(e.get("bronze_until", 0) or 0) > time.time(), "bronze_cost": BRONZE_COST, "bronze_daily": BRONZE_DAILY_CREDITS, "bronze_days": BRONZE_DAYS, "bronze_until": float(e.get("bronze_until", 0) or 0)}
+
+def _fizzy_equip(e, item):
+    _slot = FIZZY_ITEMS[item]["slot"]
+    _cos = e["fizzy_cosmetics"]
+    if _slot == "theme":
+        _cos["theme"] = item
+    elif _slot == "hat":
+        _cos["hat"] = item
+    elif _slot == "title":
+        _cos["title"] = item
+    elif _slot == "sparkle":
+        _cos["sparkle"] = True
+
+def _fizzy_buy(identity, item, free=False):
+    item = str(item or "").strip()
+    with CREDIT_LOCK:
+        data, e = _credit_state(identity)
+        _quest_rollover(e)
+        if item == "bronze_plan":
+            if not free and int(e["fizzy_points"]) < BRONZE_COST:
+                _save_credits(data)
+                return False, "not_enough", int(e["fizzy_points"])
+            _old_daily = _daily_for(e)
+            if not free:
+                e["fizzy_points"] = int(e["fizzy_points"]) - BRONZE_COST
+            _base = max(time.time(), float(e.get("bronze_until", 0) or 0))
+            e["bronze"] = True
+            e["bronze_until"] = _base + BRONZE_DAYS * 86400
+            _new_daily = _daily_for(e)
+            if _new_daily > _old_daily:
+                e["balance"] = int(e["balance"]) + (_new_daily - _old_daily)
+            _save_credits(data)
+            return True, "bought", int(e["fizzy_points"])
+        if item not in FIZZY_ITEMS:
+            _save_credits(data)
+            return False, "invalid", int(e["fizzy_points"])
+        if item in e["fizzy_owned"]:
+            _fizzy_equip(e, item)
+            _save_credits(data)
+            return True, "equipped", int(e["fizzy_points"])
+        if not free:
+            if int(e["fizzy_points"]) < FIZZY_ITEMS[item]["cost"]:
+                _save_credits(data)
+                return False, "not_enough", int(e["fizzy_points"])
+            e["fizzy_points"] = int(e["fizzy_points"]) - FIZZY_ITEMS[item]["cost"]
+        e["fizzy_owned"].append(item)
+        _fizzy_equip(e, item)
+        _save_credits(data)
+        return True, "bought", int(e["fizzy_points"])
+
+def _feature_info(identity):
+    if not identity:
+        return [], 0
+    with CREDIT_LOCK:
+        _data, e = _credit_state(identity)
+        return list(e.get("features", [])), int(e.get("feature_slots", 0) or 0)
+
+def _has_feature(identity, feature):
+    return feature in _feature_info(identity)[0]
+
+def _unlock_feature(identity, feature):
+    feature = str(feature or "").strip().lower()
+    with CREDIT_LOCK:
+        data, e = _credit_state(identity)
+        total = e["balance"] + e.get("promo", 0)
+        if feature not in FEATURE_LABELS:
+            _save_credits(data)
+            return False, total, "invalid_feature", list(e["features"]), int(e["feature_slots"])
+        if feature in e["features"]:
+            _save_credits(data)
+            return False, total, "already", list(e["features"]), int(e["feature_slots"])
+        if int(e["feature_slots"]) <= 0:
+            _save_credits(data)
+            return False, total, "no_slot", list(e["features"]), int(e["feature_slots"])
+        e["feature_slots"] -= 1
+        e["features"].append(feature)
+        _save_credits(data)
+        return True, total, "ok", list(e["features"]), int(e["feature_slots"])
 
 def _charge(identity, amount):
     with CREDIT_LOCK:
@@ -253,19 +838,53 @@ def _refund(identity, daily_amount=0, promo_amount=0):
 def _redeem_promo(identity, code):
     h = _promo_hash(code)
     amt = PROMO_CODE_AMOUNTS.get(h)
+    is_premium_code = amt is None and h in PREMIUM_CODE_AMOUNTS
+    if is_premium_code:
+        amt = PREMIUM_CODE_AMOUNTS[h]
+    pass_info = None
+    if amt is None:
+        pass_info = PASS_CODE_AMOUNTS.get(h)
+        if pass_info:
+            amt = pass_info[0]
+    is_feature_code = amt is None and h in FEATURE_PASS_CODE_AMOUNTS
+    if is_feature_code:
+        amt = FEATURE_PASS_CODE_AMOUNTS[h]
+    plan_info = None
+    if amt is None:
+        plan_info = PLAN_CODE_AMOUNTS.get(h)
+        if plan_info:
+            amt = plan_info[0]
     with CREDIT_LOCK:
         data, e = _credit_state(identity)
         total = e["balance"] + e.get("promo", 0)
         if amt is None:
             _save_credits(data)
-            return False, 0, total, "invalid"
+            return False, 0, total, "invalid", (bool(e.get("premium", False)) or float(e.get("premium_until", 0) or 0) > time.time())
         if h in e["promos_used"]:
             _save_credits(data)
-            return False, 0, total, "used"
+            return False, 0, total, "used", (bool(e.get("premium", False)) or float(e.get("premium_until", 0) or 0) > time.time())
+        _old_daily = _daily_for(e)
         e["promos_used"].append(h)
         e["promo"] = e.get("promo", 0) + amt
+        if is_premium_code:
+            e["premium"] = True
+        if pass_info:
+            _base = max(time.time(), float(e.get("premium_until", 0) or 0))
+            e["premium_until"] = _base + pass_info[1] * 86400
+        if is_feature_code:
+            e["feature_slots"] = int(e.get("feature_slots", 0) or 0) + 1
+        if plan_info:
+            _base = max(time.time(), float(e.get("premium_until", 0) or 0))
+            e["premium_until"] = _base + plan_info[1] * 86400
+            e["plan"] = plan_info[3]
+            e["plan_until"] = e["premium_until"]
+            if plan_info[2]:
+                e["feature_slots"] = int(e.get("feature_slots", 0) or 0) + plan_info[2]
+        _new_daily = _daily_for(e)
+        if _new_daily > _old_daily:
+            e["balance"] = int(e["balance"]) + (_new_daily - _old_daily)
         _save_credits(data)
-        return True, amt, e["balance"] + e["promo"], "ok"
+        return True, amt, e["balance"] + e["promo"], ("premium" if (is_premium_code or pass_info) else ("feature" if is_feature_code else ("plan" if plan_info else "ok"))), (bool(e.get("premium", False)) or float(e.get("premium_until", 0) or 0) > time.time())
 
 
 # ---- Fizzy, the video-fixer chatbot (memory + context aware) ----
@@ -538,11 +1157,12 @@ button:active{transform:scale(.99)} .hint{color:#9aa3b2;font-size:12px;margin-to
 </style></head><body>
 <form class="card" method="post" action="/login">
 <h1>🎬 TownAI</h1>
-<p class="sub">Enter your one-time access code to continue.<br>After redeeming, this browser stays signed in for good.</p>
+<p class="sub">Enter your one-time access code and choose a username.<br>After redeeming, this browser stays signed in for good.<br>(Owner password: leave the username blank.)</p>
 %%ERROR%%
+<input type="text" name="username" placeholder="Choose a username (code users)" value="%%USERNAME%%" autocomplete="username" maxlength="20">
 <input type="password" name="password" placeholder="Access code" autocomplete="off" required autofocus>
 <button type="submit">Enter Website</button>
-<p class="hint">Codes work only once. No code? Ask the owner.</p>
+<p class="hint">Username: 3-20 letters, numbers or underscores - no bad words or fake staff names, abusive names get banned. One account per person/device - two accounts are not allowed. Codes work only once. No code? Ask the owner.</p>
 </form></body></html>"""
 
 
@@ -568,15 +1188,18 @@ def set_status(jid, **kw):
     return cur
 
 
-def run_job(jid, version, prompt, credit_identity=None, credit_daily=0, credit_promo=0):
+def run_job(jid, version, prompt, credit_identity=None, credit_daily=0, credit_promo=0, seconds=6):
     with LOCK:  # one render at a time (engines are CPU-heavy)
         set_status(jid, state="rendering", started=time.time())
         script = os.path.join(GEN, f"{version}_gen.py")
         job_dir = os.path.join(JOBS, jid)
         video = os.path.join(job_dir, "video.mp4")
         try:
+            _env = dict(os.environ)
+            if seconds and seconds != 6:
+                _env["TOWNAI_DUR"] = str(seconds)
             r = subprocess.run([sys.executable, script, job_dir, prompt],
-                               cwd=GEN, capture_output=True, text=True, timeout=1500)
+                               cwd=GEN, capture_output=True, text=True, timeout=600 + (seconds or 6) * 20, env=_env)
             ok = r.returncode == 0 and os.path.exists(video)
             err = None if ok else ((r.stderr or "") + (r.stdout or ""))[-1500:]
             set_status(jid, state="done" if ok else "error", error=err, finished=time.time())
@@ -598,11 +1221,14 @@ class Handler(BaseHTTPRequestHandler):
         print(f"{self.command} {self.path} - {fmt % args}", flush=True)
 
     # ---- helpers -------------------------------------------------------
-    def send_json(self, obj, code=200):
+    def send_json(self, obj, code=200, extra_headers=None):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for _k, _v in extra_headers:
+                self.send_header(_k, _v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -658,15 +1284,51 @@ class Handler(BaseHTTPRequestHandler):
             if k == "townai_session":
                 return v
         return ""
+    def _cookie_value(self, name):
+        for part in (self.headers.get("Cookie", "") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v
+        return ""
+
+    def _ensure_device_cookie(self):
+        # Retro-link: accounts created before device cookies existed get
+        # one tied to their account on their first /api/me call.
+        if self._is_owner():
+            return None
+        tok = self._session_token()
+        if not tok or not _valid_permanent(tok):
+            return None
+        ident = _identity_for_token(tok)
+        if _is_banned(ident):
+            return None
+        presented = self._cookie_value("townai_device")
+        rec = _device_record(presented)
+        if rec and rec.get("identity") == ident:
+            return None
+        uname = _username_of(ident)
+        ip_hash, ua = _request_fingerprint(self)
+        if presented and _valid_device(presented):
+            if _link_device(presented, ident, uname, ip_hash, ua):
+                return _device_cookie_value(presented)
+            return None
+        fresh = _device_token()
+        if _link_device(fresh, ident, uname, ip_hash, ua):
+            return _device_cookie_value(fresh)
+        return None
+
 
     def _authed(self):
         if PASSWORD is None:
             return True
         tok = self._session_token()
-        if tok and _valid_permanent(tok):
-            return True
         if not tok:
             return False
+        with SESSION_LOCK:
+            if tok in OWNER_TOKENS:
+                return True
+        if tok and _valid_permanent(tok):
+            return not _is_banned(_identity_for_token(tok))
         with SESSION_LOCK:
             return tok in SESSIONS
 
@@ -680,16 +1342,34 @@ class Handler(BaseHTTPRequestHandler):
 
     def _me_payload(self):
         if self._is_owner():
-            return {"owner": True, "balance": None, "daily": DAILY_CREDITS, "daily_balance": None, "promo_balance": None}
+            return {"owner": True, "balance": None, "daily": DAILY_CREDITS, "daily_balance": None, "promo_balance": None, "premium": True, "max_seconds": 150, "free_versions": sorted(FREE_VERSIONS), "premium_versions": sorted(PREMIUM_VERSIONS), "username": "Owner", "premium_permanent": True, "premium_until": 0, "plan": "diamond", "plan_until": 0, "features": [f for f, _l in FEATURE_OPTIONS], "feature_slots": 0, "fizzy": {"points": 9999, "owned": list(FIZZY_ITEMS), "cosmetics": {"theme": None, "hat": "crown", "title": "champion", "sparkle": True}, "bronze": True}}
         total, daily_bal, promo_bal = _balance_parts(self._identity())
-        return {"owner": False, "balance": total, "daily": DAILY_CREDITS,
-                "daily_balance": daily_bal, "promo_balance": promo_bal}
+        _p_active, _p_perm, _p_until = _premium_info(self._identity())
+        prem = _p_active
+        _feats, _slots = _feature_info(self._identity())
+        _plan = ""
+        _plan_until = 0.0
+        _daily = DAILY_CREDITS
+        _fizzy = {"points": 0, "owned": [], "cosmetics": {"theme": None, "hat": None, "title": None, "sparkle": False}, "bronze": False}
+        with CREDIT_LOCK:
+            _cd, _ce = _credit_state(self._identity())
+            _plan_until = float(_ce.get("plan_until", 0) or 0)
+            if _plan_until > time.time():
+                _plan = str(_ce.get("plan", "") or "")
+            _daily = _daily_for(_ce)
+            _fizzy = {"points": int(_ce.get("fizzy_points", 0) or 0), "owned": list(_ce.get("fizzy_owned", [])), "cosmetics": dict(_ce.get("fizzy_cosmetics", {})), "bronze": bool(_ce.get("bronze", False)) and float(_ce.get("bronze_until", 0) or 0) > time.time(), "bronze_until": float(_ce.get("bronze_until", 0) or 0)}
+        return {"owner": False, "balance": total, "daily": _daily,
+                "daily_balance": daily_bal, "promo_balance": promo_bal,
+                "premium": prem, "max_seconds": 150 if (prem or "long" in _feats) else 60,
+                "free_versions": sorted(FREE_VERSIONS), "premium_versions": sorted(PREMIUM_VERSIONS),
+                "username": _username_of(self._identity()), "premium_permanent": _p_perm, "premium_until": _p_until, "features": _feats, "feature_slots": _slots, "plan": _plan, "plan_until": _plan_until, "fizzy": _fizzy}
 
     def _redirect(self, loc, cookie=None):
         self.send_response(302)
         self.send_header("Location", loc)
         if cookie:
-            self.send_header("Set-Cookie", cookie)
+            for _c in (cookie if isinstance(cookie, (list, tuple)) else [cookie]):
+                self.send_header("Set-Cookie", _c)
         self.end_headers()
 
     def _require_auth(self, u):
@@ -711,13 +1391,27 @@ class Handler(BaseHTTPRequestHandler):
         if self._authed():
             return self._redirect("/")
         errv = (parse_qs(urlparse(self.path).query).get("err", [""])[0] or "")
+        who = (parse_qs(urlparse(self.path).query).get("who", [""])[0] or "")[:20]
+        who = who.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
         if errv == "used":
             errmsg = '<p class="err">This code was already used. Each code works only once — please use a new code.</p>'
         elif errv == "1":
             errmsg = '<p class="err">That code is not valid. Please try again.</p>'
+        elif errv == "user_missing":
+            errmsg = '<p class="err">Please choose a username first (3-20 letters, numbers or underscores), then enter your code.</p>'
+        elif errv == "user_bad":
+            errmsg = '<p class="err">That username is not allowed - use 3-20 letters, numbers or underscores, starting with a letter. No bad words or fake staff/admin names.</p>'
+        elif errv == "user_taken":
+            errmsg = '<p class="err">That username is already taken. Please choose another one.</p>'
+        elif errv == "user_banned":
+            errmsg = '<p class="err">That username is banned and cannot be used again.</p>'
+        elif errv == "two_accounts":
+            errmsg = '<p class="err">This browser/device already has an account' + (f' (<b>@{who}</b>)' if who else '') + '. One account per person - having two accounts is not allowed. Please log in with your first account instead (ask the owner if you forgot it).</p>'
         else:
             errmsg = ""
-        body = LOGIN_HTML.replace("%%ERROR%%", errmsg).encode()
+        uname = (parse_qs(urlparse(self.path).query).get("u", [""])[0] or "")[:20]
+        uname = uname.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+        body = LOGIN_HTML.replace("%%ERROR%%", errmsg).replace("%%USERNAME%%", uname).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -729,22 +1423,49 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length", "0"))
             form = parse_qs(self.rfile.read(n).decode() or "")
             pw = (form.get("password") or [""])[0]
+            uname = (form.get("username") or [""])[0]
         except Exception:
             pw = ""
+            uname = ""
         if PASSWORD is None:
             return self._redirect("/")
         ch = _code_hash(pw)
         if ch in ACCESS_CODE_HASHES:
             with CODE_LOCK:
                 consumed = _load_consumed()
-                if ch not in consumed:
-                    consumed.add(ch)
-                    _save_consumed(consumed)
-                    cookie = (f"townai_session={_permanent_token()}; Path=/; HttpOnly; "
-                              f"SameSite=Lax; Max-Age={PERMANENT_MAX_AGE}")
-                    return self._redirect("/", cookie)
-            time.sleep(1.0)
-            return self._redirect("/login?err=used")
+                if ch in consumed:
+                    time.sleep(0.5)
+                    return self._redirect("/login?err=used")
+                if not self._is_owner():
+                    _cur_tok = self._session_token()
+                    if _cur_tok and _valid_permanent(_cur_tok):
+                        return self._redirect("/login?err=two_accounts")
+                    _drec = _device_record(self._cookie_value("townai_device"))
+                    if _drec and _drec.get("identity"):
+                        _who = quote(str(_drec.get("username") or ""), safe="")
+                        return self._redirect(f"/login?err=two_accounts&u={quote(uname.strip(), safe='')}&who={_who}")
+                problem = _validate_username(uname)
+                if problem:
+                    return self._redirect(f"/login?err=user_{problem}&u={quote(uname.strip(), safe='')}")
+                tok = _permanent_token()
+                _new_ident = _identity_for_token(tok)
+                if not _register_username(_new_ident, uname):
+                    return self._redirect(f"/login?err=user_taken&u={quote(uname.strip(), safe='')}")
+                consumed.add(ch)
+                _save_consumed(consumed)
+                cookie = (f"townai_session={tok}; Path=/; HttpOnly; "
+                          f"SameSite=Lax; Max-Age={PERMANENT_MAX_AGE}")
+                _ip_hash, _ua = _request_fingerprint(self)
+                _dev_tok = self._cookie_value("townai_device")
+                _cookies = [cookie]
+                if _dev_tok and _valid_device(_dev_tok):
+                    if _link_device(_dev_tok, _new_ident, uname.strip(), _ip_hash, _ua):
+                        _cookies.append(_device_cookie_value(_dev_tok))
+                else:
+                    _fresh_dev = _device_token()
+                    if _link_device(_fresh_dev, _new_ident, uname.strip(), _ip_hash, _ua):
+                        _cookies.append(_device_cookie_value(_fresh_dev))
+                return self._redirect("/", _cookies)
         if hmac.compare_digest(pw.encode(), PASSWORD.encode()):
             tok = secrets.token_hex(32)
             with SESSION_LOCK:
@@ -764,7 +1485,9 @@ class Handler(BaseHTTPRequestHandler):
         if u == "/" or u == "/index.html":
             return self.serve_file(os.path.join(SITE, "index.html"), "text/html")
         if u == "/api/me":
-            return self.send_json(self._me_payload())
+            _payload = self._me_payload()
+            _dev_cookie = self._ensure_device_cookie()
+            return self.send_json(_payload, extra_headers=[("Set-Cookie", _dev_cookie)] if _dev_cookie else None)
         if u == "/api/health/deps":
             if not self._is_owner():
                 return self.send_json({"error": "owner only"}, 403)
@@ -783,7 +1506,31 @@ class Handler(BaseHTTPRequestHandler):
                 report["ffmpeg"] = f"MISSING ({_e})"
             report["playwright_browsers"] = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "default")
             report["python"] = sys.executable
+            for _rel in ("roblox_chess/engine/film.py", "roblox_chess/fonts/LuckiestGuy.ttf",
+                         "Version1_Engine/fonts/Fredoka-Bold.ttf", "Version3_Engine/rickchar.py"):
+                _found = "MISSING"
+                for _root in ("/home/user", "/app", os.path.normpath(os.path.join(HERE, ".."))):
+                    if os.path.exists(os.path.join(_root, _rel)):
+                        _found = "OK " + os.path.join(_root, _rel); break
+                report[_rel] = _found
+            try:
+                import glob as _glob
+                _chrom = None
+                for _pat in ("/ms-playwright/chromium-*/chrome-linux64/chrome",
+                             "/opt/playwright/browsers/chromium-*/chrome-linux64/chrome",
+                             os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome"),
+                             "/root/.cache/ms-playwright/chromium-*/chrome-linux64/chrome"):
+                    _hits = sorted(_glob.glob(_pat))
+                    if _hits:
+                        _chrom = _hits[0]; break
+                report["chromium"] = ("OK " + _chrom) if _chrom else "MISSING (playwright default will be tried)"
+            except Exception as _e:
+                report["chromium"] = f"ERR ({_e})"
             return self.send_json(report)
+        if u == "/api/admin/users":
+            if not self._is_owner():
+                return self.send_json({"error": "owner only"}, 403)
+            return self.send_json({"users": _all_users_for_admin()})
         if u.startswith("/api/jobs/"):
             rest = u[len("/api/jobs/"):]
             if rest.endswith("/video.mp4"):
@@ -823,11 +1570,18 @@ class Handler(BaseHTTPRequestHandler):
             if u == "/api/chat":
                 skey = "owner" if self._is_owner() else self._identity()
                 reply, revised, intents, options = _fizzy_chat_reply(message, version if version in VERSIONS else "", prompt, skey)
+                if not self._is_owner():
+                    _quest_progress(self._identity(), "chat_fizzy", 1)
+                    if len(message.split()) >= 10:
+                        _quest_progress(self._identity(), "wordy_friend", 1)
                 return self.send_json({"reply": reply, "revised_prompt": revised, "intents": intents, "options": options})
             if version not in VERSIONS:
                 return self.send_json({"error": "Pick a version first, then ask Fizzy to fix its video."}, 400)
             if not prompt:
                 return self.send_json({"error": "Generate a video first, then Fizzy can fix it."}, 400)
+            _fix_identity = None if self._is_owner() else self._identity()
+            if version in PREMIUM_VERSIONS and not (self._is_owner() or _is_premium(_fix_identity) or _has_feature(_fix_identity, version)):
+                return self.send_json({"error": f"🔒 {version.upper()} is Premium. Versions 1-3 are free for everyone - redeem a premium promo code in Settings to unlock Versions 4-8. or unlock just this version forever with a Feature Pass in the Shop. (Fizzy chat itself is still free.)", "premium_required": True, "premium_version": True}, 403)
             revised, intents = _fizzy_revise_for_fix(prompt, message, "owner" if self._is_owner() else self._identity())
             if not revised:
                 return self.send_json({"error": "Tell Fizzy what to change in the video."}, 400)
@@ -843,10 +1597,48 @@ class Handler(BaseHTTPRequestHandler):
             set_status(jid, state="queued", version=version, prompt=revised, created=time.time(), fizzy_fix=True)
             threading.Thread(target=run_job, args=(jid, version, revised, identity, credit_daily, credit_promo), daemon=True).start()
             print(f"[fizzy] fix job {jid} queued {version}: {revised!r}", flush=True)
+            _quest_progress(identity, "fix_video", 1)
             what = ", ".join(intents) if intents else "your change"
             reply = f"On it! Re-rendering with {what}: \"" + revised + "\" — that used credits, and if the render fails they come right back."
             return self.send_json({"job_id": jid, "state": "queued", "version": version,
                                    "revised_prompt": revised, "reply": reply})
+        if u == "/api/set-username":
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(n).decode() or "{}")
+            except Exception:
+                return self.send_json({"error": "bad JSON"}, 400)
+            if self._is_owner():
+                return self.send_json({"error": "Owner account does not need a username."}, 400)
+            ident = self._identity()
+            if _username_of(ident):
+                return self.send_json({"error": "Your username is already set and cannot be changed.", "username": _username_of(ident)}, 400)
+            problem = _validate_username(str(data.get("username", "")), ident)
+            if problem:
+                _msgs = {"missing": "Please enter a username.", "bad": "That username is not allowed - use 3-20 letters, numbers or underscores, starting with a letter. No bad words or fake staff/admin names.", "taken": "That username is already taken.", "banned": "That username is banned and cannot be used again."}
+                return self.send_json({"error": _msgs.get(problem, "Invalid username."), "reason": problem}, 400)
+            if not _register_username(ident, str(data.get("username", ""))):
+                return self.send_json({"error": "That username is already taken.", "reason": "taken"}, 400)
+            return self.send_json({"ok": True, "username": _username_of(ident)})
+        if u in ("/api/admin/ban", "/api/admin/unban", "/api/admin/unlink-device"):
+            if not self._is_owner():
+                return self.send_json({"error": "owner only"}, 403)
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(n).decode() or "{}")
+            except Exception:
+                return self.send_json({"error": "bad JSON"}, 400)
+            target = str(data.get("identity", "")).strip()
+            if not target:
+                return self.send_json({"error": "No user selected."}, 400)
+            if target == self._identity():
+                return self.send_json({"error": "You cannot ban yourself."}, 400)
+            if target not in _load_users() and target not in _load_credits():
+                return self.send_json({"error": "Unknown user."}, 404)
+            if u.endswith("/unlink-device"):
+                return self.send_json({"ok": True, "identity": target, "unlinked": _unlink_device_for_identity(target)})
+            e = _set_banned(target, u.endswith("/ban"))
+            return self.send_json({"ok": True, "identity": target, "username": e.get("username"), "banned": bool(e.get("banned"))})
         if u == "/api/redeem-promo":
             try:
                 n = int(self.headers.get("Content-Length", "0"))
@@ -855,11 +1647,53 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "bad JSON"}, 400)
             if self._is_owner():
                 return self.send_json({"error": "Owner account is unlimited — no credits needed.", "balance": None}, 400)
-            ok, amount, balance, why = _redeem_promo(self._identity(), str(data.get("code", "")))
+            ok, amount, balance, why, is_prem = _redeem_promo(self._identity(), str(data.get("code", "")))
             if not ok:
                 msg = "That promo code was already redeemed by you." if why == "used" else "That promo code is not valid."
                 return self.send_json({"error": msg, "balance": balance}, 400)
-            return self.send_json({"ok": True, "amount": amount, "balance": balance})
+            _feats, _slots = _feature_info(self._identity())
+            _d_daily = DAILY_CREDITS
+            with CREDIT_LOCK:
+                _dd, _ee = _credit_state(self._identity())
+                _d_daily = _daily_for(_ee)
+            return self.send_json({"ok": True, "amount": amount, "balance": balance, "premium": is_prem, "kind": why, "features": _feats, "feature_slots": _slots, "daily": _d_daily})
+        if u in ("/api/fizzy/quests", "/api/fizzy/event", "/api/fizzy/buy"):
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(n).decode() or "{}") if n > 0 else {}
+            except Exception:
+                return self.send_json({"error": "bad JSON"}, 400)
+            _fident = "owner" if self._is_owner() else self._identity()
+            if u == "/api/fizzy/event":
+                _ev = str(data.get("event", "") or "")
+                if _ev in ("visit_shop", "visit_settings", "visit_home"):
+                    _quest_progress(_fident, _ev, 1)
+            elif u == "/api/fizzy/buy":
+                _okb, _whyb, _pts = _fizzy_buy(_fident, str(data.get("item", "")), free=self._is_owner())
+                if not _okb:
+                    _msgb = "That fun item doesn't exist in Fizzy's Shop." if _whyb == "invalid" else "Not enough ✨ Fizzy Points yet - finish today's quests!"
+                    _pl = _fizzy_payload(_fident)
+                    return self.send_json({"error": _msgb, "points": _pl["points"]}, 400)
+                _quest_progress(_fident, "spender", 1)
+            _payload = _fizzy_payload(_fident)
+            if self._is_owner():
+                _payload["points"] = 9999
+            return self.send_json(_payload)
+        if u == "/api/unlock-feature":
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(n).decode() or "{}")
+            except Exception:
+                return self.send_json({"error": "bad JSON"}, 400)
+            if self._is_owner():
+                return self.send_json({"error": "Owner already has every feature unlocked.", "features": [f for f, _l in FEATURE_OPTIONS], "feature_slots": 0}, 400)
+            ok, balance, why, feats, slots = _unlock_feature(self._identity(), str(data.get("feature", "")))
+            if not ok:
+                _msgs = {"invalid_feature": "Pick a valid feature: Version 4, 5, 6, 7, 8, or Long videos.",
+                         "already": "That feature is already free forever for you.",
+                         "no_slot": "No Feature Pass pick waiting - redeem a Feature Pass code first (see Shop)."}
+                return self.send_json({"error": _msgs.get(why, "Could not unlock that feature."), "features": feats, "feature_slots": slots, "balance": balance}, 400)
+            return self.send_json({"ok": True, "features": feats, "feature_slots": slots, "balance": balance})
         if u != "/api/generate":
             return self.send_json({"error": "not found"}, 404)
         try:
@@ -875,8 +1709,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "prompt is empty"}, 400)
         if len(prompt) > 300:
             prompt = prompt[:300]
-        cost = CREDIT_COSTS.get(version, 10)
+        try:
+            seconds = int(data.get("seconds") or 6)
+        except Exception:
+            seconds = 6
+        seconds = max(6, min(150, seconds))
         identity = None if self._is_owner() else self._identity()
+        _prem = self._is_owner() or (identity is not None and _is_premium(identity))
+        _feats, _slots = _feature_info(identity)
+        if version in PREMIUM_VERSIONS and not (_prem or version in _feats):
+            return self.send_json({"error": f"🔒 {version.upper()} is Premium. Versions 1-3 are free for everyone - redeem a premium promo code in Settings to unlock Versions 4-8, or unlock just this version forever with a Feature Pass in the Shop.", "premium_required": True, "premium_version": True}, 403)
+        _limit = 150 if (_prem or "long" in _feats) else 60
+        if seconds > _limit:
+            return self.send_json({"error": "Videos over 60 seconds are Premium (up to 2.5 minutes) - redeem a premium promo code in Settings, or pick Long videos with a Feature Pass in the Shop.", "premium_required": True}, 403)
+        base_cost = CREDIT_COSTS.get(version, 10)
+        cost = (base_cost * seconds + 5) // 6  # longer renders cost more (never itemized in UI)
         credit_daily = credit_promo = 0
         if identity is not None:
             charged, balance, credit_daily, credit_promo = _charge(identity, cost)
@@ -884,9 +1731,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": f"Not enough credits. You have {balance} credits left. Credits refill tomorrow — or redeem a promo code in Settings!", "balance": balance}, 402)
         jid = uuid.uuid4().hex[:10]
         os.makedirs(os.path.join(JOBS, jid), exist_ok=True)
-        set_status(jid, state="queued", version=version, prompt=prompt, created=time.time())
-        threading.Thread(target=run_job, args=(jid, version, prompt, identity, credit_daily, credit_promo), daemon=True).start()
+        set_status(jid, state="queued", version=version, prompt=prompt, created=time.time(), seconds=seconds)
+        threading.Thread(target=run_job, args=(jid, version, prompt, identity, credit_daily, credit_promo, seconds), daemon=True).start()
         print(f"[job {jid}] queued {version}: {prompt!r}", flush=True)
+        if identity is not None:
+            _quest_progress(identity, "create_video", 1)
+            _quest_progress(identity, "marathon", 1)
+            if seconds >= 20:
+                _quest_progress(identity, "long_video", 1)
+            if len(prompt) >= 80:
+                _quest_progress(identity, "big_prompt", 1)
+            _quest_version_tour(identity, version)
         return self.send_json({"job_id": jid, "state": "queued", "version": version})
 
 
