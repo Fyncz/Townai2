@@ -93,6 +93,7 @@ ACCESS_CODE_HASHES = {
     "89d8876313cff24ed3398a3c7bd1279129cb2813311711d5f9ad87b2b461ca74",
     "6af97fa7bee4c3738abea4e9071d8a3dc9b472c7207b99656f380e2be6969d23",
     "1acd4955240a64f7d483a0dcda1bd009dc427fb7600afbd610efc6e02abd4aef",
+    "5a3088e170ce6338a9499b518c4c7623abea380de2836944d51372462cf1eac2",
 }
 for _extra_code in (os.environ.get("TOWNAI_ACCESS_CODES") or "").split(","):
     if _norm_code(_extra_code):
@@ -436,6 +437,7 @@ PREMIUM_CODE_AMOUNTS = {
     "4b670c04a3bf21b5025ce3ba6863eef0c1672345f173588ea2d559135b09d9c2": 250,
     "69ef34625da7a4af706be66d5dddaaf1afccfc7c1b14f6dbe15030c4a0f37eeb": 250,
     "0581de533fb4573b9afaee9c49773b9bb08dd36ed508a818b69707913f714497": 250,
+    "5a3088e170ce6338a9499b518c4c7623abea380de2836944d51372462cf1eac2": 1500,
 }
 for _pair in (os.environ.get("TOWNAI_PREMIUM_CODES") or "").split(","):
     _pair = _pair.strip()
@@ -1188,6 +1190,36 @@ def set_status(jid, **kw):
     return cur
 
 
+def _job_progress(jid, st):
+    """Live % from frames actually written (every engine writes frames/f_NNNNN.jpg|png)."""
+    version = str(st.get("version") or "")
+    try:
+        seconds = int(st.get("seconds") or 6)
+    except Exception:
+        seconds = 6
+    fps = 12 if version == "v5" else 24
+    total = max(1, seconds * fps)
+    frames_done = 0
+    try:
+        frames_dir = os.path.join(JOBS, jid, "frames")
+        frames_done = sum(1 for f in os.listdir(frames_dir)
+                          if f.startswith("f_") and f.lower().endswith((".jpg", ".jpeg", ".png")))
+    except Exception:
+        frames_done = 0
+    state = st.get("state")
+    if state == "done":
+        return {"progress": 100, "frames_done": total, "frames_total": total, "stage": "done"}
+    if state == "queued":
+        return {"progress": 0, "frames_done": 0, "frames_total": total, "stage": "queued"}
+    if frames_done >= total:
+        pct, stage = 95, "finishing"
+    else:
+        pct, stage = int(frames_done / total * 95), "rendering"
+        if state == "rendering" and pct < 1:
+            pct = 1
+    return {"progress": pct, "frames_done": min(frames_done, total), "frames_total": total, "stage": stage}
+
+
 def run_job(jid, version, prompt, credit_identity=None, credit_daily=0, credit_promo=0, seconds=6):
     with LOCK:  # one render at a time (engines are CPU-heavy)
         set_status(jid, state="rendering", started=time.time())
@@ -1453,6 +1485,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._redirect(f"/login?err=user_taken&u={quote(uname.strip(), safe='')}")
                 consumed.add(ch)
                 _save_consumed(consumed)
+                if ch in PREMIUM_CODE_AMOUNTS or ch in PROMO_CODE_AMOUNTS or ch in PASS_CODE_AMOUNTS or ch in FEATURE_PASS_CODE_AMOUNTS or ch in PLAN_CODE_AMOUNTS:
+                    _redeem_promo(_new_ident, pw)
                 cookie = (f"townai_session={tok}; Path=/; HttpOnly; "
                           f"SameSite=Lax; Max-Age={PERMANENT_MAX_AGE}")
                 _ip_hash, _ua = _request_fingerprint(self)
@@ -1540,6 +1574,7 @@ class Handler(BaseHTTPRequestHandler):
             st = get_status(jid)
             if st is None:
                 return self.send_json({"state": "missing"}, 404)
+            st.update(_job_progress(jid, st))
             if st.get("state") == "done":
                 st["video_url"] = f"/api/jobs/{jid}/video.mp4"
             return self.send_json(st)
@@ -1707,8 +1742,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": f"unknown version {version!r}"}, 400)
         if not prompt:
             return self.send_json({"error": "prompt is empty"}, 400)
-        if len(prompt) > 300:
-            prompt = prompt[:300]
+        if len(prompt) > 2000:
+            prompt = prompt[:2000]
         try:
             seconds = int(data.get("seconds") or 6)
         except Exception:

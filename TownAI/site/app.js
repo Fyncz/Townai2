@@ -162,9 +162,9 @@ function renderVersion(v) {
     <p class="hint dur-note" id="durNote">Over 60 seconds is Premium — redeem a premium promo code in Settings. Longer videos take longer to render.</p>
     <div class="genrow">
       <button id="genBtn" class="btn" style="--acc:${v.acc}">🎬 Generate Video</button>
-      <p class="hint">Real render — usually 1–4 minutes. <span id="genBalance"></span></p>
+      <p class="hint">Real render — watch the live progress bar below. <span id="genBalance"></span></p>
     </div>
-    <div id="status" class="status"><div class="spinner"></div><span id="statusText">Queued…</span></div>
+    <div id="status" class="status"><div class="spinner"></div><div class="status-main"><span id="statusText">Queued…</span><div class="render-bar"><div id="renderFill" class="render-fill"></div></div></div><span id="renderPct" class="render-pct">0%</span></div>
     <div id="errbox" class="errbox"></div>
     <div id="result" class="result">
       <video id="vid" controls playsinline preload="metadata"></video><br>
@@ -200,6 +200,14 @@ function renderVersion(v) {
   paintDurChips();
   const statusEl = document.getElementById("status");
   const statusText = document.getElementById("statusText");
+  const renderFill = document.getElementById("renderFill");
+  const renderPct = document.getElementById("renderPct");
+  const setProgress = (pct, label) => {
+    const p = Math.max(0, Math.min(100, Math.round(pct || 0)));
+    if (renderFill) renderFill.style.width = p + "%";
+    if (renderPct) renderPct.textContent = p + "%";
+    if (label && statusText) statusText.textContent = label;
+  };
   const errbox = document.getElementById("errbox");
   const resultEl = document.getElementById("result");
   const vid = document.getElementById("vid");
@@ -227,6 +235,7 @@ function renderVersion(v) {
     genBtn.disabled = true;
     statusEl.classList.add("show");
     statusText.textContent = "Sending your prompt to " + v.name + "…";
+    setProgress(0);
     let job;
     try {
       const r = await fetch("/api/generate", {
@@ -250,14 +259,13 @@ function renderVersion(v) {
         const secs = Math.round((Date.now() - t0) / 1000);
         if (st.state === "done") {
           stopPoll();
-          statusEl.classList.remove("show");
-          genBtn.disabled = false;
+          setProgress(100, "\u2713 Done! Your video is rendered.");
           fizzyLast = {version: v.id, prompt: prompt, job_id: job.job_id};
           const fr = document.getElementById("fizzyFixRow"); if (fr) fr.hidden = false;
           vid.src = st.video_url;
           dl.href = st.video_url;
           resultEl.classList.add("show");
-          resultEl.scrollIntoView({ behavior: "smooth", block: "center" });
+          setTimeout(() => { statusEl.classList.remove("show"); genBtn.disabled = false; resultEl.scrollIntoView({ behavior: "smooth", block: "center" }); }, 900);
         } else if (st.state === "error") {
           stopPoll();
           statusEl.classList.remove("show");
@@ -265,9 +273,13 @@ function renderVersion(v) {
           errbox.textContent = "⚠ Generation failed:\n" + (st.error || "unknown error");
           errbox.classList.add("show");
         } else {
-          statusText.textContent = (st.state === "rendering"
-            ? `🎬 ${v.name} is rendering your video… (${secs}s)`
-            : "Queued — waiting for the renderer…");
+          const pct = (typeof st.progress === "number") ? st.progress : 0;
+          if (st.state === "rendering") {
+            if (st.stage === "finishing") setProgress(Math.max(pct, 95), `🎬 ${v.name} nearly done — putting the finishing touches…`);
+            else setProgress(pct, `🎬 ${v.name} is rendering… frame ${st.frames_done || 0} / ${st.frames_total || "?"}`);
+          } else {
+            setProgress(0, "Queued — waiting for the renderer…");
+          }
         }
       } catch (e) { /* keep polling */ }
     };
